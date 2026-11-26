@@ -1,30 +1,34 @@
 """
-Keploy Python agent – always-on trace, per-test diff, std-lib filtered.
+Keploy Python agent – per-test trace under Keploy only, std-lib filtered.
 """
 
 from __future__ import annotations
-import os, sys, json, time, socket, threading, logging, trace
+import os, sys, json, time, socket, errno, threading, logging, trace
 import sysconfig, site, pathlib
 from typing import Dict, Tuple
 
 # ------------------------------------------------ configuration
-CONTROL_SOCK = "/tmp/coverage_control.sock"
-DATA_SOCK    = "/tmp/coverage_data.sock"
+# Keploy sets KEPLOY_COVERAGE_DIR when it runs the app (k8s-proxy in a replay
+# pod, the CLI in `keploy test`): the folder its agent and this one share the
+# sockets in. Not set, the app is not under Keploy and this agent does nothing.
+COVERAGE_DIR = os.getenv("KEPLOY_COVERAGE_DIR", "").strip()
+CONTROL_SOCK = os.path.join(COVERAGE_DIR, "coverage_control.sock")
+DATA_SOCK    = os.path.join(COVERAGE_DIR, "coverage_data.sock")
 
 APP_ROOT  = pathlib.Path(os.getenv("KEPLOY_APP_SOURCE_DIR", os.getcwd())).resolve()
 AGENT_DIR = pathlib.Path(__file__).parent.resolve()
 STDLIB    = pathlib.Path(sysconfig.get_paths()["stdlib"]).resolve()
 SITE_PKGS = [pathlib.Path(p).resolve() for p in site.getsitepackages()]
 
-
-logging.basicConfig(level=logging.INFO,
-                    format='[Keploy Agent] %(asctime)s - %(message)s')
+# Its own logger: the app's log setup is left as the app made it.
+_stderr = logging.StreamHandler()
+_stderr.setFormatter(logging.Formatter('[Keploy Agent] %(asctime)s - %(message)s'))
+log = logging.getLogger("keploy_agent")
+log.addHandler(_stderr); log.setLevel(logging.INFO); log.propagate = False
 
 # ------------------------------------------------ global tracer
+# Started with the control socket, at the end of this file.
 _tracer = trace.Trace(count=1, trace=0)
-sys.settrace(_tracer.globaltrace)           # main thread
-threading.settrace(_tracer.globaltrace)     # all future threads
-logging.info("Global tracer started for every thread")
 
 # ------------------------------------------------ agent state
 lock            = threading.Lock()
@@ -85,8 +89,8 @@ def _emit(test_id: str):
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
         s.connect(DATA_SOCK); s.sendall(payload)
 
-    logging.info(f"[{test_id}] sent {len(data)} file(s) / "
-                 f"{sum(len(v) for v in data.values())} line(s)")
+    log.info(f"[{test_id}] sent {len(data)} file(s) / "
+             f"{sum(len(v) for v in data.values())} line(s)")
 
 # ------------------------------------------------ per-connection handler
 def _run(cmd: str) -> bool:
@@ -94,20 +98,20 @@ def _run(cmd: str) -> bool:
     global current_id, baseline_counts, baseline_tids
     action, sep, test_id = cmd.partition(" ")
     if not sep:
-        logging.warning(f"Invalid command: {cmd!r}")
+        log.warning(f"Invalid command: {cmd!r}")
         return False
 
     with lock:
         if action == "START":
-            logging.info(f"START {test_id}")
+            log.info(f"START {test_id}")
             try:
                 _tracer.results().counts.clear()    # start from 0 hits
             except Exception as e:
                 # Counts not reset would hold the lines of the tests before
                 # this one: the START is not taken, and its END is ignored.
                 current_id = None
-                logging.error(f"[{test_id}] could not reset the counts: {e}",
-                              exc_info=True)
+                log.error(f"[{test_id}] could not reset the counts: {e}",
+                          exc_info=True)
                 return False
             baseline_counts = {}                    # diff against empty dict
             baseline_tids = _current_tids()         # remember threads
@@ -115,24 +119,24 @@ def _run(cmd: str) -> bool:
             return True
 
         if action == "END":
-            logging.info(f"END   {test_id}")
+            log.info(f"END   {test_id}")
             if test_id != current_id:
-                logging.warning(f"END {test_id} does not match the test "
-                                f"started ({current_id}): no coverage sent")
+                log.warning(f"END {test_id} does not match the test "
+                            f"started ({current_id}): no coverage sent")
                 return False
             try:
                 _wait_for_worker_exit(baseline_tids)
                 time.sleep(0.02)
                 _emit(test_id)
             except Exception as e:
-                logging.error(f"[{test_id}] could not send the coverage: {e}",
-                              exc_info=True)
+                log.error(f"[{test_id}] could not send the coverage: {e}",
+                          exc_info=True)
                 return False
             finally:
                 current_id = None
             return True
 
-        logging.warning(f"Unknown command: {action}")
+        log.warning(f"Unknown command: {action}")
         return False
 
 def _handle(conn: socket.socket):
@@ -142,25 +146,30 @@ def _handle(conn: socket.socket):
         try:
             raw = fp.readline()
         except OSError as e:
-            logging.warning(f"Could not read a command: {e}")
+            log.warning(f"Could not read a command: {e}")
             return
         if not raw: return                          # closed with no command
         cmd = raw.strip()
         try:
             taken = _run(cmd)
         except Exception as e:
-            logging.error(f"Handler error: {e}", exc_info=True); taken = False
+            log.error(f"Handler error: {e}", exc_info=True); taken = False
         try: conn.sendall(REPLY_TAKEN if taken else REPLY_IGNORED)
         except OSError as e:
-            logging.warning(f"Could not answer {cmd!r}: {e}")
+            log.warning(f"Could not answer {cmd!r}: {e}")
     finally:
         try: fp.close(); conn.close()
         except Exception: pass
 
 # ------------------------------------------------ control server
 def _bind(path: str) -> socket.socket:
-    """Bind and listen on the control socket at path, replacing a stale one."""
-    if os.path.exists(path): os.remove(path)
+    """Bind and listen on the control socket at path. A file left by a process
+    that ended is replaced; one a live process listens on is not taken."""
+    if os.path.exists(path):
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+            if probe.connect_ex(path) == 0:
+                raise OSError(errno.EADDRINUSE, "a live process listens on it")
+        os.remove(path)
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
         srv.bind(path); srv.listen()
@@ -194,15 +203,21 @@ def _wait_for_worker_exit(baseline: set[int], timeout: float = 1.0):
 # The control socket is bound here, before this import returns, so it is
 # there before the app can say it is ready: bound on a thread, the bind could
 # come after the app's port, and the first test's START then found no one
-# listening and its coverage was lost. Commands are served on a thread. A
-# socket that cannot be bound is said, and the app runs on without coverage.
-try:
-    _srv = _bind(CONTROL_SOCK)
-except OSError as e:
-    logging.error(f"Could not start the Keploy control server at "
+# listening and its coverage was lost. Commands are served on a thread that
+# does not keep the program alive. A socket that cannot be bound is said, and
+# the app runs on without coverage and without the tracer: no one could ask
+# for its lines. Not under Keploy, nothing starts.
+if COVERAGE_DIR:
+    try:
+        _srv = _bind(CONTROL_SOCK)
+    except OSError as e:
+        log.error(f"Could not start the Keploy control server at "
                   f"{CONTROL_SOCK}: {e}")
-else:
-    logging.info(f"Keploy control server at {CONTROL_SOCK}")
-    threading.Thread(target=_server, args=(_srv,), daemon=False,
-                     name="KeployControlServer").start()
-    logging.info("Keploy agent ready (always-on tracer, clean start per test)")
+    else:
+        sys.settrace(_tracer.globaltrace)           # main thread
+        threading.settrace(_tracer.globaltrace)     # all future threads
+        log.info("Global tracer started for every thread")
+        log.info(f"Keploy control server at {CONTROL_SOCK}")
+        threading.Thread(target=_server, args=(_srv,), daemon=True,
+                         name="KeployControlServer").start()
+        log.info("Keploy agent ready (clean start per test)")

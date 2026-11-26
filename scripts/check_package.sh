@@ -73,8 +73,8 @@ python -m venv "$tmp/venv"
 # --no-index: the agent needs nothing but Python, so nothing may be fetched.
 "$tmp/venv/bin/python" -m pip install --quiet --no-index "dist/$wheel" \
   || fail "the wheel does not install with no package index: it needs more than Python"
-# The agent's control thread is not a daemon, so an import that raises after
-# the thread started would never exit: the timeout ends it.
+# An import that hangs (a thread that keeps the program alive, say) would
+# never exit: the timeout ends it.
 (cd "$tmp" && KEPLOY_AGENT_CHECK_ROOT="$tmp" timeout 60 "$tmp/venv/bin/python" - <<'PY'
 import os
 import keploy_agent

@@ -18,7 +18,18 @@ TAKEN = "ACK proto=2\n"
 IGNORED = "IGNORED proto=2\n"
 
 
-def run_case(case, tmp_path):
+def agent_env(coverage_dir):
+    """The child's environment: keploy_agent from src, and the Keploy folder
+    (KEPLOY_COVERAGE_DIR) set to coverage_dir, or unset when it is None."""
+    env = dict(os.environ, PYTHONPATH=str(ROOT / "src"))
+    env.pop("KEPLOY_APP_SOURCE_DIR", None)
+    env.pop("KEPLOY_COVERAGE_DIR", None)
+    if coverage_dir is not None:
+        env["KEPLOY_COVERAGE_DIR"] = coverage_dir
+    return env
+
+
+def run_case(case, tmp_path, under_keploy=True):
     """Run one case in a child process; return what it saw and its log.
 
     The child's import binds the control socket in a directory of this case's
@@ -26,9 +37,8 @@ def run_case(case, tmp_path):
     the same machine may be serving. The directory is a short one: a Unix
     socket path is limited to about 100 bytes, which tmp_path can pass."""
     sock_dir = tempfile.mkdtemp(prefix="kc")
-    sock = os.path.join(sock_dir, "c.sock")
-    env = dict(os.environ, PYTHONPATH=str(ROOT / "src"))
-    env.pop("KEPLOY_APP_SOURCE_DIR", None)
+    sock = os.path.join(sock_dir, "coverage_control.sock")
+    env = agent_env(sock_dir if under_keploy else None)
     try:
         # subprocess.run kills the child if it outlives the timeout.
         p = subprocess.run(
@@ -41,7 +51,8 @@ def run_case(case, tmp_path):
     lines = p.stdout.strip().splitlines()
     assert lines, p.stderr
     got = json.loads(lines[-1])
-    assert got.get("sock") == sock, p.stderr
+    if under_keploy:
+        assert got.get("sock") == sock, p.stderr
     return got, p.stderr
 
 
@@ -128,3 +139,76 @@ def test_a_socket_that_cannot_be_bound_is_said_and_the_import_goes_on(tmp_path):
     assert "KeployControlServer" not in got["threads"], log
     assert "Could not start the Keploy control server" in log
     assert "Keploy agent ready" not in log
+
+
+def test_not_under_keploy_nothing_starts(tmp_path):
+    # Production: no KEPLOY_COVERAGE_DIR, so no tracer slows the app, and no
+    # socket or thread is made.
+    got, log = run_case({"mode": "started"}, tmp_path, under_keploy=False)
+    assert got["tracer"] is False, log
+    assert got["srv"] is False, log
+    assert "KeployControlServer" not in got["threads"], log
+    assert log == ""
+
+
+def test_under_keploy_the_tracer_socket_and_thread_start(tmp_path):
+    got, log = run_case({"mode": "started"}, tmp_path)
+    assert got["tracer"] is True, log
+    assert got["srv"] is True, log
+    assert got["sock_file"] is True, log
+    assert "KeployControlServer" in got["threads"], log
+
+
+def test_a_socket_a_live_process_listens_on_is_not_taken(tmp_path):
+    # Another copy of the app, or a helper script, must not take the socket
+    # the app's agent listens on. The newcomer runs without coverage and
+    # without the tracer.
+    got, log = run_case({"mode": "live_socket"}, tmp_path)
+    assert got["live_kept"] is True, log
+    assert got["srv"] is False, log
+    assert got["tracer"] is False, log
+    assert "KeployControlServer" not in got["threads"], log
+    assert "a live process listens on it" in log
+
+
+def test_the_letter_has_the_lines_the_test_ran(tmp_path):
+    (tmp_path / "app.py").write_text(
+        "def pick(n):\n"
+        "    if n == 1:\n"
+        "        return 'one'\n"
+        "    return 'other'\n")
+    got, log = run_case({"mode": "letter"}, tmp_path)
+    assert got["end"] is True, log
+    assert got["letter"]["id"] == "t1", log
+    files = got["letter"]["executedLinesByFile"]
+    assert {pathlib.Path(f).name: sorted(v) for f, v in files.items()} == {"app.py": [2, 3]}, log
+
+
+def test_the_agent_does_not_keep_a_program_alive(tmp_path):
+    # A helper script run under Keploy (one that imports the app, say) ends
+    # when its own work ends.
+    sock_dir = tempfile.mkdtemp(prefix="kc")
+    try:
+        p = subprocess.run([sys.executable, "-c", "import keploy_agent; print('done')"],
+                           cwd=tmp_path, env=agent_env(sock_dir),
+                           capture_output=True, text=True, timeout=30)
+    finally:
+        shutil.rmtree(sock_dir, ignore_errors=True)
+    assert p.returncode == 0, p.stderr
+    assert p.stdout == "done\n", p.stderr
+
+
+def test_the_apps_log_setup_is_left_alone(tmp_path):
+    # The app's own log lines keep the app's format; the agent's carry its own.
+    code = ("import logging, keploy_agent\n"
+            "logging.basicConfig(format='APP %(message)s', level=logging.INFO)\n"
+            "logging.info('hello')\n")
+    sock_dir = tempfile.mkdtemp(prefix="kc")
+    try:
+        p = subprocess.run([sys.executable, "-c", code], cwd=tmp_path, env=agent_env(sock_dir),
+                           capture_output=True, text=True, timeout=30)
+    finally:
+        shutil.rmtree(sock_dir, ignore_errors=True)
+    assert p.returncode == 0, p.stderr
+    assert "APP hello" in p.stderr.splitlines(), p.stderr
+    assert "[Keploy Agent]" in p.stderr, p.stderr

@@ -1,10 +1,11 @@
 """Runs one control-socket case against keploy_agent in its own process.
 
-keploy_agent sets a global tracer and starts a non-daemon thread when it is
-imported, so each case runs here, in a child of the test, and ends with
-os._exit. The import binds the agent's control socket: here at the case's own
-path (import_agent), never /tmp/coverage_control.sock, which a
-Keploy-instrumented app on the same machine may be serving.
+keploy_agent sets a global tracer and starts a thread when it is imported
+under Keploy, so each case runs here, in a child of the test, and ends with
+os._exit. The import binds the agent's control socket in the folder
+KEPLOY_COVERAGE_DIR names: the test sets it to a folder of the case's own,
+never /tmp, where a Keploy-instrumented app on the same machine may be
+serving.
 
 argv[1] is the case as JSON, with "sock", the control socket path the import
 binds, and one of:
@@ -22,6 +23,14 @@ binds, and one of:
       then lets the threads run and sends START.
   {"mode": "bind_fails"}
       Imports keploy_agent with every socket's listen failing.
+  {"mode": "started"}
+      Imports keploy_agent and says what it started: tracer, socket, thread.
+  {"mode": "live_socket"}
+      Listens on the path first, as a live app would, then imports keploy_agent.
+  {"mode": "letter"}
+      Listens on the data socket, imports keploy_agent and app.py from the
+      case's directory, then runs START, calls pick(1), runs END and reads
+      the letter.
 Prints one JSON line on stdout with what it saw.
 """
 
@@ -37,23 +46,9 @@ out = {}
 
 SOCK = case["sock"]
 
-# The line of keploy_agent that names its control socket.
-SOCK_LINE = 'CONTROL_SOCK = "/tmp/coverage_control.sock"'
-
 
 def import_agent():
-    """Imports keploy_agent as an app does, from its source with SOCK_LINE
-    alone changed to name SOCK, so the import binds SOCK."""
-    import importlib.util
-
-    spec = importlib.util.find_spec("keploy_agent")
-    src = spec.loader.get_source("keploy_agent")
-    if src.count(SOCK_LINE) != 1:
-        raise SystemExit(f"keploy_agent does not have the line {SOCK_LINE!r} once")
-    src = src.replace(SOCK_LINE, f"CONTROL_SOCK = {SOCK!r}")
-    ka = importlib.util.module_from_spec(spec)
-    sys.modules["keploy_agent"] = ka
-    exec(compile(src, spec.origin, "exec"), ka.__dict__)
+    import keploy_agent as ka
     out["sock"] = ka.CONTROL_SOCK
     return ka
 
@@ -194,9 +189,52 @@ def bind_fails():
     out["threads"] = [t.name for t in threading.enumerate()]
 
 
+def started():
+    ka = import_agent()
+    out["tracer"] = sys.gettrace() is not None
+    out["srv"] = hasattr(ka, "_srv")
+    out["sock_file"] = os.path.exists(SOCK)
+    out["threads"] = [t.name for t in threading.enumerate()]
+
+
+def live_socket():
+    live = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    live.bind(SOCK)
+    live.listen()
+    started()
+    # The live process still gets what is sent to the path.
+    c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    c.connect(SOCK)
+    live.settimeout(5)
+    live.accept()[0].close()
+    c.close()
+    out["live_kept"] = True
+
+
+def letter():
+    data = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    data.bind(os.path.join(os.path.dirname(SOCK), "coverage_data.sock"))
+    data.listen()
+    ka = import_agent()
+    sys.path.insert(0, os.getcwd())
+    import app  # loaded at start-up, as an app's code is
+    ka._run("START t1")
+    app.pick(1)
+    out["end"] = ka._run("END t1")
+    data.settimeout(5)
+    conn = data.accept()[0]
+    got = b""
+    while chunk := conn.recv(65536):
+        got += chunk
+    out["letter"] = json.loads(got)
+
+
 try:
     {"answers": answers,
      "bind_before_ready": bind_before_ready,
-     "bind_fails": bind_fails}[case["mode"]]()
+     "bind_fails": bind_fails,
+     "started": started,
+     "live_socket": live_socket,
+     "letter": letter}[case["mode"]]()
 finally:
     finish()

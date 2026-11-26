@@ -49,6 +49,8 @@ if __name__ == "__main__":
 
 Now, you can run your application tests using the Keploy CLI. The agent will automatically connect with Keploy.
 
+The agent works only when Keploy runs the app: Keploy sets `KEPLOY_COVERAGE_DIR`, the folder the agent's sockets go in. Anywhere else, such as in production, the import does nothing, so the app runs at full speed.
+
 ```bash
 sudo -E keploy-enterprise test -c "python3 app.py" --language python --dedup
 ```
