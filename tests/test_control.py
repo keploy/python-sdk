@@ -215,6 +215,52 @@ def test_each_letter_has_the_lines_its_test_ran(take_slot, tmp_path):
              for letter in got["letters"]]
     assert [letter["id"] for letter in got["letters"]] == ["t1", "t2"], log
     assert lines == [{"app.py": [2, 3]}, {"app.py": [2, 3, 4, 5]}], log
+    # No keploy-build.json: the lines still go, for dedup, with why the code
+    # view has nothing.
+    assert [letter["reason"]["code"] for letter in got["letters"]] == ["no_build_file"] * 2, log
+    assert [letter["language"] for letter in got["letters"]] == ["python"] * 2, log
+    assert not any("executedBlocksByFile" in letter for letter in got["letters"]), log
+
+
+PICK_APP = ("def pick(n):\n"
+            "    if n == 1:\n"
+            "        return 'one'\n"
+            "    return 'other'\n")
+
+
+def build_map(root):
+    p = subprocess.run([sys.executable, "-m", "keploy_agent", "build", str(root)],
+                       env=agent_env(None), capture_output=True, text=True, timeout=60)
+    assert p.returncode == 0, p.stderr
+    return json.loads((root / "keploy-build.json").read_text())
+
+
+def test_with_the_map_a_letter_has_its_blocks_and_the_first_of_a_set_the_map(tmp_path):
+    (tmp_path / "app.py").write_text(PICK_APP)
+    m = build_map(tmp_path)
+    got, log = run_case({"mode": "letter", "tests": [["s1/t1", [1]], ["s1/t2", [2]], ["s2/t1", [1]]]}, tmp_path)
+    one, two, three = got["letters"]
+    assert one["executedBlocksByFile"] == {"app.py": [[2, 0, 2, 0, 1], [3, 0, 3, 0, 1]]}, log
+    assert two["executedBlocksByFile"] == {"app.py": [[2, 0, 2, 0, 1], [4, 0, 4, 0, 1]]}, log
+    assert one["metaHash"] == two["metaHash"] == m["buildId"], log
+    assert one["totals"] == {"statements": len(m["blocks"]["app.py"]), "coveredStatements": 2}, log
+    # The map goes once per test set.
+    assert (one["buildBlocks"], one["buildFuncs"]) == (m["blocks"], m["funcs"]), log
+    assert "buildBlocks" not in two and "buildBlocks" in three, log
+    assert not any("reason" in letter for letter in got["letters"]), log
+    # The lines dedup reads are the same as with no map.
+    assert [sorted(v) for v in one["executedLinesByFile"].values()] == [[2, 3]], log
+
+
+def test_code_changed_after_the_map_was_made_is_said(tmp_path):
+    (tmp_path / "app.py").write_text(PICK_APP)
+    build_map(tmp_path)
+    (tmp_path / "app.py").write_text(PICK_APP + "# changed after the build\n")
+    got, log = run_case({"mode": "letter", "tests": [["t1", [1]]]}, tmp_path)
+    letter = got["letters"][0]
+    assert letter["reason"]["code"] == "build_file_stale", log
+    assert "executedBlocksByFile" not in letter, log
+    assert [sorted(v) for v in letter["executedLinesByFile"].values()] == [[2, 3]], log
 
 
 def test_the_agent_does_not_keep_a_program_alive(tmp_path):

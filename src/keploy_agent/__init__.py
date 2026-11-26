@@ -4,8 +4,10 @@ Keploy Python agent – per-test trace under Keploy only, std-lib filtered.
 
 from __future__ import annotations
 import os, sys, json, time, socket, errno, threading, logging, trace, atexit
-import sysconfig, site, pathlib
+import sysconfig, site, pathlib, hashlib
 from typing import Dict, Tuple
+
+from .build import BUILD_FILE, VERSION as BUILD_VERSION
 
 # ------------------------------------------------ configuration
 # Keploy sets KEPLOY_COVERAGE_DIR when it runs the app (k8s-proxy in a replay
@@ -111,7 +113,58 @@ def _diff(after: Dict, before: Dict):
         if hits > before.get(key, 0):
             yield key
 
+# ------------------------------------------------ the build's map
+# keploy-build.json (`python -m keploy_agent build`, see build.py) turns a
+# test's lines into the blocks the code view shows, and carries every line and
+# function of the app. It is read at the first END: an app Keploy never
+# replays pays nothing for it.
+_build: tuple | None = None                 # (map, None) or (None, reason)
+_hashes: Dict[str, str] = {}                # app file -> sha256 of its code
+_table_sent_for = None                      # test set whose letter carried the map
+
+def _load_build() -> tuple:
+    global _build
+    if _build is None:
+        path = pathlib.Path(os.getenv("KEPLOY_COVERAGE_BUILD") or APP_ROOT / BUILD_FILE)
+        fix = "add `RUN python -m keploy_agent build` to the Dockerfile after the app's code is copied, or set KEPLOY_COVERAGE_BUILD to its path"
+        try:
+            m = json.loads(path.read_text())
+        except (OSError, ValueError) as e:
+            _build = None, {"code": "no_build_file", "message": f"could not read {path} ({e}): {fix}"}
+        else:
+            if m.get("version") != BUILD_VERSION:
+                _build = None, {"code": "build_file_stale", "message": f"{path} is version {m.get('version')}, this agent reads {BUILD_VERSION}: {fix}"}
+            else:
+                m["root"] = path.resolve().parent
+                m["lines"] = {f: {b[0] for b in bs} for f, bs in m["blocks"].items()}
+                _build = m, None
+    return _build
+
+def _from_build(test_set: str, data: Dict[str, list]) -> dict:
+    """What the map adds to a test's letter: the blocks it ran, or why it has none."""
+    m, reason = _load_build()
+    if reason:
+        return {"reason": reason}
+    blocks = {}
+    for f, lines in data.items():
+        p = pathlib.Path(f)
+        rel = p.relative_to(m["root"]).as_posix() if p.is_relative_to(m["root"]) else None
+        if f not in _hashes:
+            _hashes[f] = hashlib.sha256(p.read_bytes()).hexdigest()
+        if rel not in m["files"] or m["files"][rel] != _hashes[f]:
+            return {"reason": {"code": "build_file_stale", "message": f"{f} is not the code {BUILD_FILE} was made "
+                               f"from: run `python -m keploy_agent build` after the app's code is copied"}}
+        blocks[rel] = [[line, 0, line, 0, 1] for line in sorted(m["lines"][rel].intersection(lines))]
+    part = {"executedBlocksByFile": blocks, "metaHash": m["buildId"],
+            "totals": {"statements": sum(map(len, m["lines"].values())),
+                       "coveredStatements": sum(map(len, blocks.values()))}}
+    # The map goes with the first letter of each test set, as the go-sdk sends it.
+    if _table_sent_for != test_set:
+        part.update(buildBlocks=m["blocks"], buildFuncs=m["funcs"])
+    return part
+
 def _emit(test_id: str):
+    global _table_sent_for
     after = _stable_snapshot()
     data  = {}
     for (raw, line) in _diff(after, baseline_counts):
@@ -119,15 +172,19 @@ def _emit(test_id: str):
         if _is_app_file(raw, p):
             data.setdefault(str(p), []).append(line)
 
-    payload = json.dumps({"id": test_id,
-                          "executedLinesByFile": data},
-                         separators=(",", ":")).encode()
+    test_set = test_id.split("/")[0] if "/" in test_id else ""
+    letter = {"id": test_id, "executedLinesByFile": data, "language": "python"}
+    letter.update(_from_build(test_set, data))
+    payload = json.dumps(letter, separators=(",", ":")).encode()
 
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
         s.connect(DATA_SOCK); s.sendall(payload)
+    if "buildBlocks" in letter:
+        _table_sent_for = test_set
 
     log.info(f"[{test_id}] sent {len(data)} file(s) / "
-             f"{sum(len(v) for v in data.values())} line(s)")
+             f"{sum(len(v) for v in data.values())} line(s)"
+             + (f" ({letter['reason']['code']})" if "reason" in letter else ""))
 
 # ------------------------------------------------ per-connection handler
 def _run(cmd: str) -> bool:
