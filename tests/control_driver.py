@@ -26,7 +26,11 @@ binds, and one of:
   {"mode": "started"}
       Imports keploy_agent and says what it started: tracer, socket, thread.
   {"mode": "live_socket"}
-      Listens on the path first, as a live app would, then imports keploy_agent.
+      Listens on the path first, as a live copy would, then imports keploy_agent.
+  {"mode": "fork"}
+      Imports keploy_agent and app.py, forks a worker as gunicorn does, sends
+      START and END to every copy's socket with the worker running pick(1) in
+      between, reads both letters, then lets the worker exit.
   {"mode": "letter", "tests": [[id, [n, ...]], ...], "take_slot": bool}
       Listens on the data socket, imports keploy_agent and app.py from the
       case's directory, then for each test runs START, calls pick(n) for each
@@ -40,6 +44,7 @@ import os
 import socket
 import sys
 import threading
+import time
 
 case = json.loads(sys.argv[1])
 out = {}
@@ -210,6 +215,60 @@ def live_socket():
     live.accept()[0].close()
     c.close()
     out["live_kept"] = True
+    out["own_sock"] = sys.modules["keploy_agent"]._sock
+    out["pid"] = os.getpid()
+
+
+def fork():
+    import glob
+    data = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    data.bind(os.path.join(os.path.dirname(SOCK), "coverage_data.sock"))
+    data.listen()
+    data.settimeout(5)
+    import_agent()
+    sys.path.insert(0, os.getcwd())
+    import app
+    go, done = os.pipe(), os.pipe()
+    child = os.fork()
+    if child == 0:                       # the worker: runs the test's request
+        os.read(go[0], 1)
+        app.pick(1)
+        os.write(done[1], b"x")
+        os.read(go[0], 1)
+        import atexit
+        atexit._run_exitfuncs()          # what a normal exit runs
+        os._exit(0)
+    out["child"] = child
+    names = lambda: sorted(os.path.basename(p) for p in glob.glob(os.path.join(os.path.dirname(SOCK), "coverage_control*.sock")))
+    for _ in range(100):
+        if len(names()) == 2:
+            break
+        time.sleep(0.05)
+    out["sockets"] = names()
+    out["answers"] = []
+
+    def send(cmd):
+        for name in out["sockets"]:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as c:
+                c.settimeout(5)
+                c.connect(os.path.join(os.path.dirname(SOCK), name))
+                c.sendall(cmd)
+                out["answers"].append(c.makefile().readline())
+
+    send(b"START t1\n")
+    os.write(go[1], b"x")
+    os.read(done[0], 1)
+    send(b"END t1\n")
+    out["lines"] = []
+    for _ in out["sockets"]:
+        conn = data.accept()[0]
+        got = b""
+        while chunk := conn.recv(65536):
+            got += chunk
+        out["lines"].append(sorted(v for vs in json.loads(got)["executedLinesByFile"].values() for v in vs))
+    os.write(go[1], b"x")
+    os.waitpid(child, 0)
+    out["after_exit"] = names()
 
 
 def letter():
@@ -243,6 +302,7 @@ try:
      "bind_fails": bind_fails,
      "started": started,
      "live_socket": live_socket,
-     "letter": letter}[case["mode"]]()
+     "letter": letter,
+     "fork": fork}[case["mode"]]()
 finally:
     finish()

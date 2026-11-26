@@ -134,7 +134,7 @@ def test_socket_is_bound_when_the_import_returns(tmp_path):
 def test_a_socket_that_cannot_be_bound_is_said_and_the_import_goes_on(tmp_path):
     got, log = run_case({"mode": "bind_fails"}, tmp_path)
     assert "import_error" not in got, log
-    assert got["closed"] == 1, log
+    assert got["closed"] == 3, log  # one for each name it tried
     assert got["srv"] is False, log
     assert "KeployControlServer" not in got["threads"], log
     assert "Could not start the Keploy control server" in log
@@ -160,15 +160,31 @@ def test_under_keploy_the_tracer_socket_and_thread_start(tmp_path):
 
 
 def test_a_socket_a_live_process_listens_on_is_not_taken(tmp_path):
-    # Another copy of the app, or a helper script, must not take the socket
-    # the app's agent listens on. The newcomer runs without coverage and
-    # without the tracer.
+    # Another copy of the app must not take the socket the first copy's agent
+    # listens on: it takes one named after its own pid, which Keploy's agent
+    # calls too.
     got, log = run_case({"mode": "live_socket"}, tmp_path)
     assert got["live_kept"] is True, log
-    assert got["srv"] is False, log
-    assert got["tracer"] is False, log
-    assert "KeployControlServer" not in got["threads"], log
-    assert "a live process listens on it" in log
+    assert got["srv"] is True, log
+    assert got["tracer"] is True, log
+    assert pathlib.Path(got["own_sock"]).name == f"coverage_control-{got['pid']}.sock", log
+
+
+def test_a_forked_copy_answers_on_its_own_socket(tmp_path):
+    # gunicorn loads the app once and forks its workers: each worker has its
+    # own counts and none of the parent's threads. Keploy calls every copy;
+    # the copy that ran the test sends its lines, the parent sends none. A
+    # copy that exits removes its own socket, not the parent's.
+    (tmp_path / "app.py").write_text(
+        "def pick(n):\n"
+        "    if n == 1:\n"
+        "        return 'one'\n"
+        "    return 'other'\n")
+    got, log = run_case({"mode": "fork"}, tmp_path)
+    assert got["sockets"] == sorted(["coverage_control.sock", f"coverage_control-{got['child']}.sock"]), log
+    assert got["answers"] == ["ACK proto=2\n"] * 4, log
+    assert sorted(got["lines"]) == [[], [2, 3]], log
+    assert got["after_exit"] == ["coverage_control.sock"], log
 
 
 NEW_PYTHON = sys.version_info >= (3, 12)  # has sys.monitoring
@@ -183,10 +199,13 @@ def test_each_letter_has_the_lines_its_test_ran(take_slot, tmp_path):
     # START counts it again. The second test runs lines the first one ran.
     # A slot another tool holds makes the agent use the trace module, with the
     # same letters.
+    # Code with no file (exec's <string>) is not app code, though the name,
+    # read as a path, is in the app's directory.
     (tmp_path / "app.py").write_text(
         "def pick(n):\n"
         "    if n == 1:\n"
         "        return 'one'\n"
+        "    exec('x = 1')\n"
         "    return 'other'\n")
     got, log = run_case({"mode": "letter", "take_slot": take_slot,
                          "tests": [["t1", [1, 1, 1]], ["t2", [1, 2]]]}, tmp_path)
@@ -195,7 +214,7 @@ def test_each_letter_has_the_lines_its_test_ran(take_slot, tmp_path):
     lines = [{pathlib.Path(f).name: sorted(v) for f, v in letter["executedLinesByFile"].items()}
              for letter in got["letters"]]
     assert [letter["id"] for letter in got["letters"]] == ["t1", "t2"], log
-    assert lines == [{"app.py": [2, 3]}, {"app.py": [2, 3, 4]}], log
+    assert lines == [{"app.py": [2, 3]}, {"app.py": [2, 3, 4, 5]}], log
 
 
 def test_the_agent_does_not_keep_a_program_alive(tmp_path):

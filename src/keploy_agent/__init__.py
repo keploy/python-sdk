@@ -3,7 +3,7 @@ Keploy Python agent – per-test trace under Keploy only, std-lib filtered.
 """
 
 from __future__ import annotations
-import os, sys, json, time, socket, errno, threading, logging, trace
+import os, sys, json, time, socket, errno, threading, logging, trace, atexit
 import sysconfig, site, pathlib
 from typing import Dict, Tuple
 
@@ -97,7 +97,10 @@ REPLY_TAKEN   = b"ACK proto=2\n"
 REPLY_IGNORED = b"IGNORED proto=2\n"
 
 def _is_app_file(raw: str, p: pathlib.Path) -> bool:
-    if "<frozen " in raw:               return False
+    # Code with no file of its own (<string> from exec or a namedtuple,
+    # <frozen ...>, <stdin>) is not the app's, though its name, read as a
+    # path, is in the app's directory.
+    if raw.startswith("<"):             return False
     if p.is_relative_to(AGENT_DIR):     return False
     if p.is_relative_to(STDLIB):        return False
     if any(p.is_relative_to(sp) for sp in SITE_PKGS): return False
@@ -219,6 +222,49 @@ def _server(srv: socket.socket):
     finally:
         srv.close()
 
+# An app may run several copies (gunicorn's or uvicorn's workers), each with
+# its own counts, so each copy owns a control socket, as the Node SDK's do:
+# the first takes coverage_control.sock, which every Keploy calls, the others
+# coverage_control-<pid>.sock, which Keploy's agent finds there too, then that
+# with a random part (two containers' copies can have one pid).
+def _serve():
+    """Open this copy's control socket and take Keploy's commands on a thread
+    that does not keep the program alive."""
+    global _srv, _sock, _owner
+    own = os.path.join(COVERAGE_DIR, f"coverage_control-{os.getpid()}")
+    for path in (CONTROL_SOCK, own + ".sock", f"{own}-{os.urandom(4).hex()}.sock"):
+        try:
+            _srv = _bind(path)
+            break
+        except OSError as e:
+            if e.errno != errno.EADDRINUSE:
+                raise
+    else:
+        raise OSError(errno.EADDRINUSE, "a live process listens on every name")
+    _sock, _owner = path, os.getpid()
+    threading.Thread(target=_server, args=(_srv,), daemon=True,
+                     name="KeployControlServer").start()
+    log.info(f"Keploy control server at {_sock}")
+
+def _after_fork():
+    """A forked copy (gunicorn forks its workers from one process) has the
+    parent's counts but none of its threads: it starts afresh, with a control
+    socket of its own."""
+    global lock, current_id, baseline_counts, baseline_tids
+    lock, current_id, baseline_counts, baseline_tids = threading.Lock(), None, {}, set()
+    _srv.close()                                # the parent's
+    _lines.clear(); _tracer.results().counts.clear()
+    try:
+        _serve()
+    except OSError as e:
+        log.error(f"Could not start the Keploy control server in {COVERAGE_DIR}: {e}")
+
+def _remove_socket():
+    """At exit, this copy's control socket goes (not one a forked copy inherited)."""
+    if _owner == os.getpid():
+        try: os.remove(_sock)
+        except OSError: pass
+
 
 # ---------------------------------------------------------------- thread helper
 def _current_tids() -> set[int]:
@@ -237,16 +283,15 @@ def _wait_for_worker_exit(baseline: set[int], timeout: float = 1.0):
 # The control socket is bound here, before this import returns, so it is
 # there before the app can say it is ready: bound on a thread, the bind could
 # come after the app's port, and the first test's START then found no one
-# listening and its coverage was lost. Commands are served on a thread that
-# does not keep the program alive. A socket that cannot be bound is said, and
-# the app runs on without coverage and without the tracer: no one could ask
-# for its lines. Not under Keploy, nothing starts.
+# listening and its coverage was lost. A socket that cannot be bound is said,
+# and the app runs on without coverage and without the tracer: no one could
+# ask for its lines. Not under Keploy, nothing starts.
 if COVERAGE_DIR:
     try:
-        _srv = _bind(CONTROL_SOCK)
+        _serve()
     except OSError as e:
-        log.error(f"Could not start the Keploy control server at "
-                  f"{CONTROL_SOCK}: {e}")
+        log.error(f"Could not start the Keploy control server in "
+                  f"{COVERAGE_DIR}: {e}")
     else:
         _monitoring = _use_monitoring()
         if _monitoring:
@@ -255,7 +300,6 @@ if COVERAGE_DIR:
             sys.settrace(_tracer.globaltrace)           # main thread
             threading.settrace(_tracer.globaltrace)     # all future threads
             log.info("Global tracer started for every thread")
-        log.info(f"Keploy control server at {CONTROL_SOCK}")
-        threading.Thread(target=_server, args=(_srv,), daemon=True,
-                         name="KeployControlServer").start()
+        os.register_at_fork(after_in_child=_after_fork)
+        atexit.register(_remove_socket)
         log.info("Keploy agent ready (clean start per test)")
