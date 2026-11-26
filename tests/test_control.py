@@ -245,3 +245,66 @@ def test_the_apps_log_setup_is_left_alone(tmp_path):
     assert p.returncode == 0, p.stderr
     assert "APP hello" in p.stderr.splitlines(), p.stderr
     assert "[Keploy Agent]" in p.stderr, p.stderr
+
+
+BUILD_APP = '''import functools
+
+
+def deco(f):
+    @functools.wraps(f)
+    def wrap(*a):
+        return f(*a)
+    return wrap
+
+
+@deco
+def get_user(uid):
+    if uid == 0:
+        return None
+    return {"id": uid}
+
+
+class Repo:
+    def find(self, uid):
+        def check(n):
+            return n > 0
+        return check(uid)
+'''
+
+
+def test_build_writes_every_line_and_function_of_the_app(tmp_path):
+    (tmp_path / "app.py").write_text(BUILD_APP)
+    (tmp_path / "bad.py").write_text("def broken(:\n")
+    for folder in ["venv", ".git", "__pycache__"]:  # not the app's code
+        (tmp_path / folder).mkdir()
+        (tmp_path / folder / "x.py").write_text("x = 1\n")
+    (tmp_path / "venv" / "pyvenv.cfg").write_text("")
+    p = subprocess.run([sys.executable, "-m", "keploy_agent", "build", str(tmp_path)],
+                       env=agent_env(None), capture_output=True, text=True, timeout=60)
+    assert p.returncode == 0, p.stderr
+    assert "skipped" in p.stderr and "bad.py" in p.stderr, p.stderr
+    m = json.loads((tmp_path / "keploy-build.json").read_text())
+    assert sorted(m["files"]) == ["app.py"]
+    funcs = m["funcs"]["app.py"]
+    # A function starts at its first body line (with that line's decorators):
+    # its own def and decorator lines run when the module loads.
+    assert [(f["name"], f["span"][0], f["span"][2]) for f in funcs] == [
+        ("deco", 5, 8), ("deco.wrap", 7, 7), ("get_user", 13, 15),
+        ("Repo.find", 20, 22), ("Repo.find.check", 21, 21)]
+    lines = {b[0] for b in m["blocks"]["app.py"]}
+    in_a_function = lambda n: any(f["span"][0] <= n <= f["span"][2] for f in funcs)
+
+    # Every line a call runs is in the map, inside a function.
+    code = (f"import sys; sys.path.insert(0, {str(tmp_path)!r}); import app; ran = set()\n"
+            "def t(f, e, a):\n"
+            "    if e == 'line' and f.f_code.co_filename == app.__file__: ran.add(f.f_lineno)\n"
+            "    return t\n"
+            "sys.settrace(t); app.get_user(0); app.get_user(7); app.Repo().find(3)\n"
+            "sys.settrace(None); print(sorted(ran))\n")
+    ran = json.loads(subprocess.run([sys.executable, "-c", code], env=agent_env(None), capture_output=True,
+                                    text=True, timeout=60).stdout)
+    assert set(ran) == {7, 13, 14, 15, 20, 21, 22}
+    assert set(ran) <= lines and all(map(in_a_function, ran))
+    # The lines that only run when the module loads are in the map, outside every function.
+    startup = {1, 4, 11, 12, 18, 19}
+    assert startup <= lines and not any(map(in_a_function, startup))
