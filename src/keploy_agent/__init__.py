@@ -26,9 +26,41 @@ _stderr.setFormatter(logging.Formatter('[Keploy Agent] %(asctime)s - %(message)s
 log = logging.getLogger("keploy_agent")
 log.addHandler(_stderr); log.setLevel(logging.INFO); log.propagate = False
 
-# ------------------------------------------------ global tracer
-# Started with the control socket, at the end of this file.
+# ------------------------------------------------ line tracer
+# Started with the control socket, at the end of this file. On Python 3.12+
+# sys.monitoring calls _on_line once for a line, which then costs nothing more
+# (DISABLE) until the next START turns every line back on. Older Pythons, or a
+# monitoring slot another tool (a debugger, coverage.py) holds, use the trace
+# module, which runs on every line the app runs, in every thread.
 _tracer = trace.Trace(count=1, trace=0)
+_mon = getattr(sys, "monitoring", None)
+_monitoring = False                         # sys.monitoring is the tracer
+_lines: set[tuple[str, int]] = set()        # lines run since START (monitoring)
+
+def _on_line(code, line):
+    _lines.add((code.co_filename, line))
+    return _mon.DISABLE
+
+def _use_monitoring() -> bool:
+    """Take sys.monitoring's coverage slot; False if there is none or it is taken."""
+    if _mon is None:
+        return False
+    try:
+        _mon.use_tool_id(_mon.COVERAGE_ID, "keploy")
+    except ValueError:
+        return False
+    _mon.register_callback(_mon.COVERAGE_ID, _mon.events.LINE, _on_line)
+    return True
+
+def _reset_counts():
+    """Start from 0 lines run. Cleared first, then switched on: a line run in
+    between is counted when it runs again."""
+    if _monitoring:
+        _lines.clear()
+        _mon.set_events(_mon.COVERAGE_ID, _mon.events.LINE)
+        _mon.restart_events()
+    else:
+        _tracer.results().counts.clear()
 
 # ------------------------------------------------ agent state
 lock            = threading.Lock()
@@ -40,7 +72,9 @@ baseline_tids: set[int] = set()
 # ------------------------------------------------ helpers
 def _copy_counts_once() -> dict[tuple[str, int], int]:
     while True:
-        try:  return dict(_tracer.results().counts)
+        try:
+            if _monitoring: return dict.fromkeys(_lines, 1)
+            return dict(_tracer.results().counts)
         except RuntimeError:  continue            # mutated – retry
 
 def _stable_snapshot(max_wait: float = .5) -> dict[tuple[str, int], int]:
@@ -105,7 +139,7 @@ def _run(cmd: str) -> bool:
         if action == "START":
             log.info(f"START {test_id}")
             try:
-                _tracer.results().counts.clear()    # start from 0 hits
+                _reset_counts()                     # start from 0 hits
             except Exception as e:
                 # Counts not reset would hold the lines of the tests before
                 # this one: the START is not taken, and its END is ignored.
@@ -214,9 +248,13 @@ if COVERAGE_DIR:
         log.error(f"Could not start the Keploy control server at "
                   f"{CONTROL_SOCK}: {e}")
     else:
-        sys.settrace(_tracer.globaltrace)           # main thread
-        threading.settrace(_tracer.globaltrace)     # all future threads
-        log.info("Global tracer started for every thread")
+        _monitoring = _use_monitoring()
+        if _monitoring:
+            log.info("Line tracer: sys.monitoring, each line once per test, from the first START")
+        else:
+            sys.settrace(_tracer.globaltrace)           # main thread
+            threading.settrace(_tracer.globaltrace)     # all future threads
+            log.info("Global tracer started for every thread")
         log.info(f"Keploy control server at {CONTROL_SOCK}")
         threading.Thread(target=_server, args=(_srv,), daemon=True,
                          name="KeployControlServer").start()

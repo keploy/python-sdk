@@ -171,17 +171,31 @@ def test_a_socket_a_live_process_listens_on_is_not_taken(tmp_path):
     assert "a live process listens on it" in log
 
 
-def test_the_letter_has_the_lines_the_test_ran(tmp_path):
+NEW_PYTHON = sys.version_info >= (3, 12)  # has sys.monitoring
+
+
+@pytest.mark.parametrize("take_slot", [
+    False,
+    pytest.param(True, marks=pytest.mark.skipif(not NEW_PYTHON, reason="no sys.monitoring")),
+])
+def test_each_letter_has_the_lines_its_test_ran(take_slot, tmp_path):
+    # Python 3.12+ counts each line once and then stops counting it; the next
+    # START counts it again. The second test runs lines the first one ran.
+    # A slot another tool holds makes the agent use the trace module, with the
+    # same letters.
     (tmp_path / "app.py").write_text(
         "def pick(n):\n"
         "    if n == 1:\n"
         "        return 'one'\n"
         "    return 'other'\n")
-    got, log = run_case({"mode": "letter"}, tmp_path)
-    assert got["end"] is True, log
-    assert got["letter"]["id"] == "t1", log
-    files = got["letter"]["executedLinesByFile"]
-    assert {pathlib.Path(f).name: sorted(v) for f, v in files.items()} == {"app.py": [2, 3]}, log
+    got, log = run_case({"mode": "letter", "take_slot": take_slot,
+                         "tests": [["t1", [1, 1, 1]], ["t2", [1, 2]]]}, tmp_path)
+    assert got["monitoring"] is (NEW_PYTHON and not take_slot), log
+    assert got["end"] == [True, True], log
+    lines = [{pathlib.Path(f).name: sorted(v) for f, v in letter["executedLinesByFile"].items()}
+             for letter in got["letters"]]
+    assert [letter["id"] for letter in got["letters"]] == ["t1", "t2"], log
+    assert lines == [{"app.py": [2, 3]}, {"app.py": [2, 3, 4]}], log
 
 
 def test_the_agent_does_not_keep_a_program_alive(tmp_path):

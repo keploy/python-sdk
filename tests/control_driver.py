@@ -27,10 +27,11 @@ binds, and one of:
       Imports keploy_agent and says what it started: tracer, socket, thread.
   {"mode": "live_socket"}
       Listens on the path first, as a live app would, then imports keploy_agent.
-  {"mode": "letter"}
+  {"mode": "letter", "tests": [[id, [n, ...]], ...], "take_slot": bool}
       Listens on the data socket, imports keploy_agent and app.py from the
-      case's directory, then runs START, calls pick(1), runs END and reads
-      the letter.
+      case's directory, then for each test runs START, calls pick(n) for each
+      n, runs END and reads the letter. take_slot: another tool holds
+      sys.monitoring's coverage slot first.
 Prints one JSON line on stdout with what it saw.
 """
 
@@ -79,9 +80,8 @@ def answers():
         emitted.append(test_id)
         raise ConnectionRefusedError(111, "no data socket")
 
-    class FailingTracer:
-        def results(self):
-            raise RuntimeError("counts not reset")
+    def reset_fails():
+        raise RuntimeError("counts not reset")
 
     def run_raises(cmd):
         raise ValueError("run failed")
@@ -92,7 +92,7 @@ def answers():
     for step in case["steps"]:
         stub = step.get("stub")
         if stub == "reset_fails":
-            ka._tracer = FailingTracer()
+            ka._reset_counts = reset_fails
         elif stub == "emit_fails":
             ka._emit = emit_fails
         elif stub == "emit_ok":
@@ -191,7 +191,8 @@ def bind_fails():
 
 def started():
     ka = import_agent()
-    out["tracer"] = sys.gettrace() is not None
+    out["tracer"] = ka._monitoring or sys.gettrace() is not None
+    out["monitoring"] = ka._monitoring
     out["srv"] = hasattr(ka, "_srv")
     out["sock_file"] = os.path.exists(SOCK)
     out["threads"] = [t.name for t in threading.enumerate()]
@@ -215,18 +216,25 @@ def letter():
     data = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     data.bind(os.path.join(os.path.dirname(SOCK), "coverage_data.sock"))
     data.listen()
+    data.settimeout(5)
+    if case.get("take_slot"):
+        # Another tool (a debugger, coverage.py) holds sys.monitoring's slot.
+        sys.monitoring.use_tool_id(sys.monitoring.COVERAGE_ID, "other")
     ka = import_agent()
+    out["monitoring"] = ka._monitoring
     sys.path.insert(0, os.getcwd())
     import app  # loaded at start-up, as an app's code is
-    ka._run("START t1")
-    app.pick(1)
-    out["end"] = ka._run("END t1")
-    data.settimeout(5)
-    conn = data.accept()[0]
-    got = b""
-    while chunk := conn.recv(65536):
-        got += chunk
-    out["letter"] = json.loads(got)
+    out["end"], out["letters"] = [], []
+    for test_id, picks in case["tests"]:
+        ka._run(f"START {test_id}")
+        for n in picks:
+            app.pick(n)
+        out["end"].append(ka._run(f"END {test_id}"))
+        conn = data.accept()[0]
+        got = b""
+        while chunk := conn.recv(65536):
+            got += chunk
+        out["letters"].append(json.loads(got))
 
 
 try:
