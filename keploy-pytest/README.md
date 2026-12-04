@@ -6,13 +6,19 @@ This plugin tells keploy where each test begins and ends. Through it, keploy ski
 
 ## Use
 
-The package is not published yet: install it from this folder.
+Install `keploy-pytest` from PyPI:
+
+```sh
+pip install keploy-pytest
+```
+
+To test a local checkout from this folder instead:
 
 ```sh
 pip install /path/to/python-sdk/keploy-pytest
 ```
 
-It needs Python 3.9 or later and pytest 8 or later. Its rows run on Python 3.9 with pytest 8.0, Python 3.11 with pytest 8.3, Python 3.12 with pytest 8.4 and Python 3.14 with pytest 9. Its e2e lane (`e2e/lane.sh`) installs the built wheel into a small suite and runs it under keploy 3.8.106: recorded with its provider up, replayed with the provider stopped.
+It supports Linux, macOS, and Windows with Python 3.9 or later and pytest 8 or later. Its unit test matrix runs on Linux, macOS, and Windows (Python 3.9 with pytest 8.0, Python 3.11 with pytest 8.3, Python 3.12 with pytest 8.4, and Python 3.14 with pytest 9). Its end-to-end lane (`e2e/lane.sh`) builds the wheel, installs it into a fresh pytest project, and runs it under keploy (`v3.10.1` or later) on Linux, macOS, and Windows: recorded with its provider up, replayed with the provider stopped.
 
 Installed, pytest loads it by itself (its `pytest11` entry point, named `keploy`). With `PYTEST_DISABLE_PLUGIN_AUTOLOAD` set, load it with `-p keploy_pytest.plugin`.
 
@@ -25,14 +31,26 @@ mock:
   command: python -m pytest   # CI's test command
 ```
 
+On Windows, if `mock.command` includes backslashes (such as `.venv\Scripts\python -m pytest`), leave the value unquoted or wrap it in single quotes (`'.venv\Scripts\python -m pytest'`) so YAML does not treat `\S` as an escape sequence.
+
 Run the suite under keploy with `KEPLOY_PROVEN=1`, in one pytest process. `--local` keeps the recording on disk, in `keploy/<name>/`:
+
+Linux / macOS (`bash` / `zsh`):
 
 ```sh
 KEPLOY_PROVEN=1 keploy mock record --local -c "python -m pytest"
 KEPLOY_PROVEN=1 keploy mock replay --local -c "python -m pytest"
 ```
 
-`keploy mock record` runs the command against the real dependencies, then replays it twice to judge each test before it keeps the recording. `keploy mock replay` answers every call from the recording.
+Windows (PowerShell):
+
+```powershell
+$env:KEPLOY_PROVEN = "1"
+keploy mock record --local -c "python -m pytest"
+keploy mock replay --local -c "python -m pytest"
+```
+
+`keploy mock record` runs the command against the real dependencies, then replays it twice to judge each test before it keeps the recording. `keploy mock replay` answers every call from the recording. On Linux and macOS, keploy freezes the clock for the test process; on Windows, non-Go test processes run on the real clock (keploy prints a notice once per run and marks the recording).
 
 `KEPLOY_PROVEN=1` is keploy's switch for its proven model. keploy speaks this plugin's wire, scope protocol v1 (the claim, begin and end), only under it. Without it, keploy answers the claim with a plain 404, and every test errors with `keploy: this keploy agent answered 404 to POST /agent/instance, so this pytest process cannot claim keploy's run: ...`, which names the switch.
 
@@ -69,7 +87,7 @@ A fixture's teardown error is pytest's error of the test, and pytest fails the r
 ```sh
 pip install -e . pytest-xdist pytest-django django pytest-asyncio
 python -m pytest tests
-KEPLOY_BIN=/path/to/keploy bash e2e/lane.sh   # needs root (sudo) for keploy
+KEPLOY_BIN=/path/to/keploy bash e2e/lane.sh   # uses sudo on Linux for eBPF; no sudo on macOS/Windows
 ```
 
 ## Releasing

@@ -1,5 +1,4 @@
 """Unit rows of the wire client (agent.py) and the joining rule (join.py)."""
-import errno
 import json
 import os
 import re
@@ -156,9 +155,12 @@ def test_unreachable_agent():
     port = s.getsockname()[1]
     s.close()
     e = error_of(AgentClient("http://127.0.0.1:%d" % port, "").begin, {"name": "t", "file": "f.py"})
-    # The cause as the system names it, without urllib's wrapping.
-    refused = ConnectionRefusedError(errno.ECONNREFUSED, os.strerror(errno.ECONNREFUSED))
-    assert str(e) == "keploy: cannot reach the keploy agent at http://127.0.0.1:%d: %s" % (port, refused)
+    # The cause as the system names it, without urllib's wrapping. Capture the
+    # real OS ConnectionRefusedError rather than synthesizing one so Windows
+    # WinError formatting matches the socket error raised by urllib.
+    with pytest.raises(ConnectionRefusedError) as exc:
+        socket.create_connection(("127.0.0.1", port))
+    assert str(e) == "keploy: cannot reach the keploy agent at http://127.0.0.1:%d: %s" % (port, exc.value)
     assert e.status == 0
 
 
@@ -192,25 +194,26 @@ def test_decide():
 
 
 def test_runs_inside_proc(monkeypatch):
-    assert runs_inside_proc(os.getppid())
-    assert runs_inside_proc(1) is (os.getpid() != 1)
-    assert not runs_inside_proc(os.getpid())
-    assert not runs_inside_proc(2 ** 22 + 7)
-    # A grandchild, under a shell that stays its parent, runs inside this
-    # process: read through the shell's /proc entry.
-    code = "import sys; from keploy_pytest.join import runs_inside_proc as r; print(r(int(sys.argv[1])), r(2 ** 22 + 7))"
-    out = subprocess.run(["sh", "-c", '"$0" -c "$1" "$2"; true', sys.executable, code, str(os.getpid())],
-                         check=True, capture_output=True, text=True).stdout
-    assert out == "True False\n"
-    # A command name may hold ") " and what looks like the fields after it:
-    # the parent is read after the last ')'. The grandchild runs under a
-    # process named so.
-    code = ("import subprocess, sys\n"
-            "open('/proc/self/comm', 'w').write('k) S 1 1')\n"
-            "subprocess.run([sys.executable, '-c', 'import sys; from keploy_pytest.join import runs_inside_proc as r; "
-            "print(r(int(sys.argv[1])))', sys.argv[1]], check=True)\n")
-    out = subprocess.run([sys.executable, "-c", code, str(os.getpid())], check=True, capture_output=True, text=True).stdout
-    assert out == "True\n"
+    if os.path.exists("/proc/self/stat"):
+        assert runs_inside_proc(os.getppid())
+        assert runs_inside_proc(1) is (os.getpid() != 1)
+        assert not runs_inside_proc(os.getpid())
+        assert not runs_inside_proc(2 ** 22 + 7)
+        # A grandchild, under a shell that stays its parent, runs inside this
+        # process: read through the shell's /proc entry.
+        code = "import sys; from keploy_pytest.join import runs_inside_proc as r; print(r(int(sys.argv[1])), r(2 ** 22 + 7))"
+        out = subprocess.run(["sh", "-c", '"$0" -c "$1" "$2"; true', sys.executable, code, str(os.getpid())],
+                             check=True, capture_output=True, text=True).stdout
+        assert out == "True False\n"
+        # A command name may hold ") " and what looks like the fields after it:
+        # the parent is read after the last ')'. The grandchild runs under a
+        # process named so.
+        code = ("import subprocess, sys\n"
+                "open('/proc/self/comm', 'w').write('k) S 1 1')\n"
+                "subprocess.run([sys.executable, '-c', 'import sys; from keploy_pytest.join import runs_inside_proc as r; "
+                "print(r(int(sys.argv[1])))', sys.argv[1]], check=True)\n")
+        out = subprocess.run([sys.executable, "-c", code, str(os.getpid())], check=True, capture_output=True, text=True).stdout
+        assert out == "True\n"
     # Without /proc it cannot tell, and takes the marker at its word.
     real = os.path.exists
     monkeypatch.setattr(os.path, "exists", lambda p: False if p == "/proc/self/stat" else real(p))

@@ -10,11 +10,14 @@ description = "Join a pytest suite to keploy's Universal Mocker: keploy mock rec
 readme = "README.md"
 requires-python = ">=3.9"
 license = "Apache-2.0"
+license-files = ["LICENSE"]
 authors = [{ name = "Keploy", email = "hello@keploy.io" }]
 classifiers = [
     "Framework :: Pytest",
     "Programming Language :: Python :: 3",
     "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
     "Topic :: Software Development :: Testing",
 ]
 # pytest 8 is the first whose hook wrappers this plugin uses (wrapper=True).

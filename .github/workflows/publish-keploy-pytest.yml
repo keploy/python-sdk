@@ -99,10 +99,10 @@ jobs:
           python scripts/release_version.py "keploy-pytest-v$version" dist
       - name: The metadata renders on PyPI
         run: python -m twine check --strict dist/*
-      - name: The wheel carries the plugin and its entry point
+      - name: The wheel and sdist carry the plugin, entry point, and LICENSE
         run: |
           python - <<'EOF'
-          import glob, sys, zipfile
+          import glob, sys, tarfile, zipfile
           (whl,) = glob.glob("dist/*.whl")
           z = zipfile.ZipFile(whl)
           names = set(z.namelist())
@@ -110,7 +110,13 @@ jobs:
           (ep,) = [n for n in names if n.endswith(".dist-info/entry_points.txt")]
           if "[pytest11]\nkeploy = keploy_pytest.plugin" not in z.read(ep).decode():
               missing.append("the pytest11 entry point keploy = keploy_pytest.plugin")
+          if not any(n.endswith(".dist-info/licenses/LICENSE") for n in names):
+              missing.append("Apache-2.0 LICENSE in wheel dist-info/licenses")
+          (sdist,) = glob.glob("dist/*.tar.gz")
+          with tarfile.open(sdist, "r:gz") as t:
+              if not any(m.name.endswith("/LICENSE") for m in t.getmembers()):
+                  missing.append("Apache-2.0 LICENSE in sdist")
           if missing:
-              print(f"::error::the wheel would ship without {', '.join(missing)}")
+              print(f"::error::the built package would ship without {', '.join(missing)}")
               sys.exit(1)
           EOF

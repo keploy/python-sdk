@@ -1002,12 +1002,15 @@ def test_file_named_from_keploys_project_folder(suite, agent, monkeypatch):
     (real / "sub").mkdir()
     (real / "sub" / "test_x.py").write_text("def test_x():\n    pass\n")
     link = suite.path / "link"
-    link.symlink_to(real)
+    try:
+        link.symlink_to(real, target_is_directory=True)
+    except OSError as e:
+        pytest.skip("symlinks unavailable on this system: %s" % e)
     monkeypatch.setenv("KEPLOY_MOCK_PROJECT", str(link))
     monkeypatch.chdir(link / "sub")
     r = suite.runpytest_subprocess("-p", "no:cacheprovider", "test_x.py")
     r.assert_outcomes(passed=1)
-    assert agent.calls[0][1] == {"key": ".", "dir": str(real)}
+    assert agent.calls[0][1] == {"key": ".", "dir": os.path.realpath(str(real))}
     assert agent.log()[1:] == ["begin sub/test_x.py::test_x", "end sub/test_x.py::test_x passed"]
 
 
@@ -1020,7 +1023,10 @@ def test_file_named_through_a_symlink(suite, agent, monkeypatch):
     (real / "sub").mkdir()
     (real / "sub" / "test_x.py").write_text("def test_x():\n    pass\n")
     link = suite.path / "link"
-    link.symlink_to(real)
+    try:
+        link.symlink_to(real, target_is_directory=True)
+    except OSError as e:
+        pytest.skip("symlinks unavailable on this system: %s" % e)
     monkeypatch.setenv("KEPLOY_MOCK_PROJECT", str(link))
     r = suite.runpytest_subprocess("-p", "no:cacheprovider", "link/sub/test_x.py")
     r.assert_outcomes(passed=1)
@@ -1079,11 +1085,15 @@ def test_member_of_a_claimed_process_is_inert(suite, agent, monkeypatch):
 
 def test_marker_of_another_process_claims(suite, agent, monkeypatch):
     # pid 1 is no ancestor of the suite's process inside a pid namespace of
-    # its own only; a pid no process has is never one.
+    # its own only; a pid no process has is never one. Without /proc (macOS,
+    # Windows), runs_inside_proc takes the marker at its word and stays inert.
     monkeypatch.setenv("KEPLOY_TEST_PID", str(2 ** 22 + 7))
     suite.makepyfile(test_a="def test_a():\n    pass\n")
     run(suite).assert_outcomes(passed=1)
-    assert agent.log() == ["claim .", "begin test_a.py::test_a", "end test_a.py::test_a passed"]
+    if os.path.exists("/proc/self/stat"):
+        assert agent.log() == ["claim .", "begin test_a.py::test_a", "end test_a.py::test_a passed"]
+    else:
+        assert agent.calls == []
 
 
 def test_skip_set_aside(suite, agent):
