@@ -54,8 +54,12 @@ def raw_agent():
 
     yield answer
     # Ends a thread still waiting for its call: accept fails once the
-    # listener is shut.
-    listener.shutdown(socket.SHUT_RDWR)
+    # listener is shut. Windows refuses to shut a listening socket
+    # (WSAENOTCONN / WinError 10057); closing it below wakes accept there.
+    try:
+        listener.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
     listener.close()
     for t in threads:
         t.join()

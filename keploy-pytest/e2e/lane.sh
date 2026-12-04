@@ -204,7 +204,7 @@ WHY=()
 [ "$EC" -eq 1 ] || WHY+=("exit $EC, want 1")
 [ "$(pytest_summary replay-miss)" = "1 failed, 2 passed, 1 error" ] || WHY+=("pytest says '$(pytest_summary replay-miss)'")
 error_of replay-miss "ERROR at teardown of TestOrders.test_prices_a_book" |
-  grep -aqE "keploy: GET /price/pen to .*127\.0\.0\.1.*:$PORT.* had no recorded answer \(path differs\)" ||
+  grep -aqE "keploy: GET /price/pen to 127\.0\.0\.1:$PORT had no recorded answer \(path differs\)" ||
   WHY+=("pytest's error of test_prices_a_book does not carry keploy's miss")
 has replay-miss "FAILED_BY_KEPLOY  $PRICES (failed): keploy/unmocked_call" || WHY+=("keploy does not hold the miss against test_prices_a_book")
 judge replay-miss "a call with no recorded answer errors its own test with keploy's text; the others pass"
@@ -215,7 +215,7 @@ WHY=()
 [ "$EC" -eq 1 ] || WHY+=("exit $EC, want 1")
 [ "$(pytest_summary replay-unconsumed)" = "3 passed, 1 error" ] || WHY+=("pytest says '$(pytest_summary replay-unconsumed)'")
 error_of replay-unconsumed "ERROR at teardown of TestOrders.test_reserves_a_book" |
-  grep -aqE "keploy: recorded call POST /reserve \(mock-[0-9]+\) was never made\." ||
+  grep -aqE "keploy: recorded call POST /reserve \(mock-1\) was never made\." ||
   WHY+=("pytest's error of test_reserves_a_book does not carry keploy's unmade call")
 has replay-unconsumed "FAILED_BY_KEPLOY  $RESERVES (failed): keploy/unconsumed_mock" || WHY+=("keploy does not hold the unmade call against test_reserves_a_book")
 judge replay-unconsumed "a recorded call the test no longer makes errors that test with keploy's text; the others pass"
