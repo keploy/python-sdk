@@ -1,0 +1,32 @@
+# Weekly, grouped Dependabot updates for the Python SDK.
+# Grouping keeps the PR count bounded (at most three a week: Actions,
+# root package, pytest plugin) instead of one PR per pin.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    groups:
+      actions:
+        patterns:
+          - "*"
+  - package-ecosystem: pip
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    groups:
+      python-dependencies:
+        patterns:
+          - "*"
+  - package-ecosystem: pip
+    directory: /keploy-pytest
+    schedule:
+      interval: weekly
+      day: monday
+    groups:
+      pytest-dependencies:
+        patterns:
+          - "*"
