@@ -128,3 +128,11 @@ def test_a_socket_that_cannot_be_bound_is_said_and_the_import_goes_on(tmp_path):
     assert "KeployControlServer" not in got["threads"], log
     assert "Could not start the Keploy control server" in log
     assert "Keploy agent ready" not in log
+
+
+def test_coverage_only_names_source_files(tmp_path):
+    got, log = run_case({"mode": "coverage_files"}, tmp_path)
+    assert got["coverage"]["id"] == "test_coverage", log
+    assert got["coverage"]["executedLinesByFile"] == {
+        str(tmp_path / "app.py"): [1, 2],
+    }, log

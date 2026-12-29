@@ -22,6 +22,8 @@ binds, and one of:
       then lets the threads run and sends START.
   {"mode": "bind_fails"}
       Imports keploy_agent with every socket's listen failing.
+  {"mode": "coverage_files"}
+      Runs real and in-memory code, then captures the emitter's JSON.
 Prints one JSON line on stdout with what it saw.
 """
 
@@ -194,9 +196,44 @@ def bind_fails():
     out["threads"] = [t.name for t in threading.enumerate()]
 
 
+def coverage_files():
+    """Run code from a real source file and from an in-memory filename."""
+    ka = import_agent()
+    ka._tracer.results().counts.clear()
+    source = os.path.join(os.getcwd(), "app.py")
+    code = "value = 1\nvalue += 1\n"
+    with open(source, "w") as f:
+        f.write(code)
+    globals_ = {"__file__": source}
+    exec(compile(code, source, "exec"), globals_)
+    exec(compile(code, "<string>", "exec"), globals_)
+    # The emitter's payload is the behavior under test. Freeze the trace
+    # and capture the outgoing JSON without needing a second Unix server.
+    sys.settrace(None)
+    threading.settrace(None)
+
+    class Transport:
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            pass
+        def connect(self, path):
+            pass
+        def sendall(self, data):
+            out["coverage"] = json.loads(data)
+
+    original_socket = ka.socket.socket
+    ka.socket.socket = lambda *args: Transport()
+    try:
+        ka._emit("test_coverage")
+    finally:
+        ka.socket.socket = original_socket
+
+
 try:
     {"answers": answers,
      "bind_before_ready": bind_before_ready,
-     "bind_fails": bind_fails}[case["mode"]]()
+     "bind_fails": bind_fails,
+     "coverage_files": coverage_files}[case["mode"]]()
 finally:
     finish()
