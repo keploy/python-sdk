@@ -59,7 +59,9 @@ REPLY_TAKEN   = b"ACK proto=2\n"
 REPLY_IGNORED = b"IGNORED proto=2\n"
 
 def _is_app_file(raw: str, p: pathlib.Path) -> bool:
-    if "<frozen " in raw:               return False
+    # In-memory code (e.g. exec or doctest) has a synthetic filename.
+    # Resolving it would invent a source file under the app directory.
+    if raw.startswith("<") and raw.endswith(">"): return False
     if p.is_relative_to(AGENT_DIR):     return False
     if p.is_relative_to(STDLIB):        return False
     if any(p.is_relative_to(sp) for sp in SITE_PKGS): return False
